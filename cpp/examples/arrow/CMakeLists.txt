@@ -18,7 +18,8 @@
 add_arrow_example(row_wise_conversion_example)
 
 if(ARROW_JSON)
-  add_arrow_example(simdjson_row_converter EXTRA_LINK_LIBS arrow::simdjson)
+  add_arrow_example(json_to_arrow_converter EXTRA_LINK_LIBS arrow::simdjson)
+  add_arrow_example(arrow_to_json_converter)
   add_arrow_example(from_json_string_example EXTRA_LINK_LIBS)
 endif()
 

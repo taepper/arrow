@@ -47,9 +47,11 @@ provides several utilities:
 * :class:`arrow::TableBatchReader`: read a table in a batch at a time, with each
   batch being a zero-copy slice.
 
-The following example shows how to implement conversion between JSON rows
-and Arrow objects. You can read the full code example at
-https://github.com/apache/arrow/blob/main/cpp/examples/arrow/simdjson_row_converter.cc
+The following examples show how to implement conversion between JSON rows
+and Arrow objects. You can read the full code examples at
+https://github.com/apache/arrow/blob/main/cpp/examples/arrow/json_to_arrow_converter.cc
+and
+https://github.com/apache/arrow/blob/main/cpp/examples/arrow/arrow_to_json_converter.cc
 
 Writing conversions to Arrow
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -63,7 +65,7 @@ check the first N rows to infer a schema if there is none already available.
 
 At the top level, we define a function ``ConvertToRecordBatch``:
 
-.. literalinclude:: ../../../../cpp/examples/arrow/simdjson_row_converter.cc
+.. literalinclude:: ../../../../cpp/examples/arrow/json_to_arrow_converter.cc
    :language: cpp
    :start-at: arrow::Result<std::shared_ptr<arrow::RecordBatch>> ConvertToRecordBatch(
    :end-at: }  // ConvertToRecordBatch
@@ -84,7 +86,7 @@ strings, booleans, structs, and lists. The ``Unwrap`` helper converts simdjson r
 ``arrow::Result`` values, while ``GetField`` retrieves object fields and represents missing
 fields as ``std::nullopt``.
 
-.. literalinclude:: ../../../../cpp/examples/arrow/simdjson_row_converter.cc
+.. literalinclude:: ../../../../cpp/examples/arrow/json_to_arrow_converter.cc
    :language: cpp
    :start-at: // Collect the values of the given fields from each JSON object, one vector per
    :end-at: }  // GetAllChildValues
@@ -104,9 +106,9 @@ into one JSON object per row. The ``ArrowToJsonConverter`` class uses
 :class:`arrow::Iterator` of JSON rows. Processing smaller batches can be more efficient than
 converting the entire table at once.
 
-.. literalinclude:: ../../../../cpp/examples/arrow/simdjson_row_converter.cc
+.. literalinclude:: ../../../../cpp/examples/arrow/arrow_to_json_converter.cc
    :language: cpp
-   :start-at: // Convert a single row of an Arrow record batch into a JSON object.
+   :start-at: // Convert a single batch of Arrow data into JSON rows.
    :end-at: };  // ArrowToJsonConverter
    :linenos:
    :lineno-match:
@@ -117,7 +119,7 @@ recursively converting nested arrays. The ``AppendJsonString`` helper escapes st
 ``FormatPrimitive`` formats numeric and boolean values, and ``ObjectToJson`` combines
 converted column values into a JSON object.
 
-.. literalinclude:: ../../../../cpp/examples/arrow/simdjson_row_converter.cc
+.. literalinclude:: ../../../../cpp/examples/arrow/arrow_to_json_converter.cc
    :language: cpp
    :start-at: /// \brief Visitor that writes the elements of one Arrow array as JSON.
    :end-at: };  // JsonColumnWriter
