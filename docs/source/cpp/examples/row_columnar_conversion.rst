@@ -73,23 +73,23 @@ At the top level, we define a function ``ConvertToRecordBatch``:
    :lineno-match:
 
 First we use :class:`arrow::RecordBatchBuilder`, which conveniently creates builders
-for each field in the schema. We parse each JSON row into its own simdjson DOM document
-using a single parser, keeping the documents alive throughout conversion. The
-``GetAllChildValues`` helper collects the values for all fields in one pass over the rows.
-A ``JsonValueConverter`` then uses ``arrow::VisitTypeInline`` to append each column's
-values to its builder, recursively handling nested structs and lists. At the end, we call
-``batch->ValidateFull()`` to check the integrity of the resulting record batch.
+for each field in the schema. We then parse the JSON rows one at a time with a single
+simdjson parser, which reuses its internal buffers for every row. For each row, a
+``JsonValueConverter`` uses ``arrow::VisitTypeInline`` to append the value of every field
+directly to its column builder, recursing into the child builders of nested structs and
+lists. At the end, we call ``batch->ValidateFull()`` to check the integrity of the
+resulting record batch.
 
 The ``JsonValueConverter`` class is responsible for appending JSON values to Arrow array
 builders according to their Arrow data types. It supports integers, floating-point numbers,
-strings, booleans, structs, and lists. The ``Unwrap`` helper converts simdjson results into
-``arrow::Result`` values, while ``GetField`` retrieves object fields and represents missing
-fields as ``std::nullopt``.
+strings, booleans, structs, and lists. Null and missing values are appended as nulls. The
+``Unwrap`` helper converts simdjson results into ``arrow::Result`` values, while
+``GetField`` retrieves object fields and represents missing fields as ``std::nullopt``.
 
 .. literalinclude:: ../../../../cpp/examples/arrow/json_to_arrow_converter.cc
    :language: cpp
-   :start-at: // Collect the values of the given fields from each JSON object, one vector per
-   :end-at: }  // GetAllChildValues
+   :start-at: /// \brief Visitor that appends a JSON value to an Arrow builder.
+   :end-at: };  // JsonValueConverter
    :linenos:
    :lineno-match:
 

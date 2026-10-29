@@ -78,42 +78,21 @@ using JsonValue = std::optional<simdjson::dom::element>;
 
 bool IsNull(const JsonValue& value) { return !value.has_value() || value->is_null(); }
 
-// Collect the values of the given fields from each JSON object, one vector per
-// field. Missing fields and fields of null objects are returned as std::nullopt.
-arrow::Result<std::vector<std::vector<JsonValue>>> GetAllChildValues(
-    const std::vector<JsonValue>& objects, const arrow::FieldVector& fields) {
-  std::vector<std::vector<JsonValue>> children(fields.size());
-  for (auto& values : children) {
-    values.reserve(objects.size());
-  }
-
-  for (const JsonValue& value : objects) {
-    if (IsNull(value)) {
-      for (auto& values : children) {
-        values.push_back(std::nullopt);
-      }
-      continue;
-    }
-    ARROW_ASSIGN_OR_RAISE(auto object,
-                          Unwrap(value->get_object(), "Failed to get JSON object"));
-    for (size_t i = 0; i < fields.size(); ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto child, GetField(object, fields[i]->name()));
-      children[i].push_back(child);
-    }
-  }
-  return children;
-}  // GetAllChildValues
-
-/// \brief Visitor that appends the JSON values of one column to an Arrow builder.
+/// \brief Visitor that appends a JSON value to an Arrow builder.
 ///
-/// Implements Visit() methods for each Arrow type; each one appends one value per row.
+/// Implements Visit() methods for each Arrow type; each one appends the current
+/// value directly to the builder, recursing into the child builders for nested
+/// types.
 class JsonValueConverter {
  public:
-  /// \brief Append `values` (one per row) to `builder`, according to `type`.
+  /// \brief Append `value` to `builder`, according to `type`.
   arrow::Status Convert(const arrow::DataType& type, arrow::ArrayBuilder* builder,
-                        const std::vector<JsonValue>& values) {
+                        const JsonValue& value) {
+    if (IsNull(value)) {
+      return builder->AppendNull();
+    }
     builder_ = builder;
-    values_ = &values;
+    value_ = *value;
     return arrow::VisitTypeInline(type, this);
   }
 
@@ -125,133 +104,73 @@ class JsonValueConverter {
 
   arrow::Status Visit(const arrow::Int64Type& type) {
     auto* builder = static_cast<arrow::Int64Builder*>(builder_);
-    for (const JsonValue& value : *values_) {
-      if (IsNull(value)) {
-        ARROW_RETURN_NOT_OK(builder->AppendNull());
-      } else if (value->is_uint64()) {
-        ARROW_ASSIGN_OR_RAISE(auto number,
-                              Unwrap(value->get_uint64(), "Failed to get JSON uint64"));
-        if (number > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-          return arrow::Status::Invalid("JSON uint64 value does not fit in int64");
-        }
-        ARROW_RETURN_NOT_OK(builder->Append(static_cast<int64_t>(number)));
-      } else {
-        ARROW_ASSIGN_OR_RAISE(auto number,
-                              Unwrap(value->get_int64(), "Failed to get JSON int64"));
-        ARROW_RETURN_NOT_OK(builder->Append(number));
+    if (value_.is_uint64()) {
+      ARROW_ASSIGN_OR_RAISE(auto number,
+                            Unwrap(value_.get_uint64(), "Failed to get JSON uint64"));
+      if (number > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return arrow::Status::Invalid("JSON uint64 value does not fit in int64");
       }
+      return builder->Append(static_cast<int64_t>(number));
     }
-    return arrow::Status::OK();
+    ARROW_ASSIGN_OR_RAISE(auto number,
+                          Unwrap(value_.get_int64(), "Failed to get JSON int64"));
+    return builder->Append(number);
   }
 
   arrow::Status Visit(const arrow::DoubleType& type) {
     auto* builder = static_cast<arrow::DoubleBuilder*>(builder_);
-    for (const JsonValue& value : *values_) {
-      if (IsNull(value)) {
-        ARROW_RETURN_NOT_OK(builder->AppendNull());
-      } else {
-        ARROW_ASSIGN_OR_RAISE(auto number,
-                              Unwrap(value->get_double(), "Failed to get JSON double"));
-        ARROW_RETURN_NOT_OK(builder->Append(number));
-      }
-    }
-    return arrow::Status::OK();
+    ARROW_ASSIGN_OR_RAISE(auto number,
+                          Unwrap(value_.get_double(), "Failed to get JSON double"));
+    return builder->Append(number);
   }
 
   arrow::Status Visit(const arrow::StringType& type) {
     auto* builder = static_cast<arrow::StringBuilder*>(builder_);
-    for (const JsonValue& value : *values_) {
-      if (IsNull(value)) {
-        ARROW_RETURN_NOT_OK(builder->AppendNull());
-      } else {
-        ARROW_ASSIGN_OR_RAISE(auto string,
-                              Unwrap(value->get_string(), "Failed to get JSON string"));
-        ARROW_RETURN_NOT_OK(builder->Append(string));
-      }
-    }
-    return arrow::Status::OK();
+    ARROW_ASSIGN_OR_RAISE(auto string,
+                          Unwrap(value_.get_string(), "Failed to get JSON string"));
+    return builder->Append(string);
   }
 
   arrow::Status Visit(const arrow::BooleanType& type) {
     auto* builder = static_cast<arrow::BooleanBuilder*>(builder_);
-    for (const JsonValue& value : *values_) {
-      if (IsNull(value)) {
-        ARROW_RETURN_NOT_OK(builder->AppendNull());
-      } else {
-        ARROW_ASSIGN_OR_RAISE(auto boolean,
-                              Unwrap(value->get_bool(), "Failed to get JSON boolean"));
-        ARROW_RETURN_NOT_OK(builder->Append(boolean));
-      }
-    }
-    return arrow::Status::OK();
+    ARROW_ASSIGN_OR_RAISE(auto boolean,
+                          Unwrap(value_.get_bool(), "Failed to get JSON boolean"));
+    return builder->Append(boolean);
   }
 
   arrow::Status Visit(const arrow::StructType& type) {
     auto* builder = static_cast<arrow::StructBuilder*>(builder_);
+    ARROW_ASSIGN_OR_RAISE(auto object,
+                          Unwrap(value_.get_object(), "Failed to get JSON object"));
+    ARROW_RETURN_NOT_OK(builder->Append());
 
-    // Collect all child values in one pass over the rows, then convert each
-    // child column recursively.
-    ARROW_ASSIGN_OR_RAISE(auto children, GetAllChildValues(*values_, type.fields()));
+    // Append each field to its child builder. Missing fields become nulls.
     for (int i = 0; i < type.num_fields(); ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto child, GetField(object, type.field(i)->name()));
       JsonValueConverter child_converter;
       ARROW_RETURN_NOT_OK(child_converter.Convert(
-          *type.field(i)->type(), builder->child_builder(i).get(), children[i]));
-    }
-
-    // Make null bitmap
-    for (const JsonValue& value : *values_) {
-      ARROW_RETURN_NOT_OK(builder->Append(!IsNull(value)));
+          *type.field(i)->type(), builder->child_builder(i).get(), child));
     }
     return arrow::Status::OK();
   }
 
   arrow::Status Visit(const arrow::ListType& type) {
     auto* builder = static_cast<arrow::ListBuilder*>(builder_);
-
-    // Values and offsets need to be interleaved in ListBuilder, so first collect the
-    // elements of all the lists and convert them into a temporary array.
-    std::vector<JsonValue> child_values;
-    std::vector<int64_t> sizes;
-    for (const JsonValue& value : *values_) {
-      int64_t size = 0;
-      if (!IsNull(value)) {
-        ARROW_ASSIGN_OR_RAISE(auto array,
-                              Unwrap(value->get_array(), "Failed to get JSON array"));
-        for (simdjson::dom::element element : array) {
-          child_values.push_back(element);
-          ++size;
-        }
-      }
-      sizes.push_back(size);
-    }
-
-    std::unique_ptr<arrow::ArrayBuilder> tmp_value_builder;
-    ARROW_ASSIGN_OR_RAISE(tmp_value_builder,
-                          arrow::MakeBuilder(builder->value_builder()->type()));
-    JsonValueConverter child_converter;
-    ARROW_RETURN_NOT_OK(child_converter.Convert(*type.value_type(),
-                                                tmp_value_builder.get(), child_values));
-
-    std::shared_ptr<arrow::Array> values_array;
-    ARROW_RETURN_NOT_OK(tmp_value_builder->Finish(&values_array));
-    arrow::ArraySpan values_span(*values_array->data());
-
-    arrow::ArrayBuilder* value_builder = builder->value_builder();
-    int64_t offset = 0;
-    for (size_t i = 0; i < values_->size(); ++i) {
-      ARROW_RETURN_NOT_OK(builder->Append(!IsNull((*values_)[i])));
-      if (sizes[i] > 0) {
-        ARROW_RETURN_NOT_OK(
-            value_builder->AppendArraySlice(values_span, offset, sizes[i]));
-        offset += sizes[i];
-      }
+    ARROW_ASSIGN_OR_RAISE(auto array,
+                          Unwrap(value_.get_array(), "Failed to get JSON array"));
+    // Start a new list, then append its elements to the value builder.
+    ARROW_RETURN_NOT_OK(builder->Append());
+    for (simdjson::dom::element element : array) {
+      JsonValueConverter child_converter;
+      ARROW_RETURN_NOT_OK(
+          child_converter.Convert(*type.value_type(), builder->value_builder(), element));
     }
     return arrow::Status::OK();
   }
 
  private:
   arrow::ArrayBuilder* builder_ = nullptr;
-  const std::vector<JsonValue>* values_ = nullptr;
+  simdjson::dom::element value_;
 };  // JsonValueConverter
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> ConvertToRecordBatch(
@@ -265,31 +184,24 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ConvertToRecordBatch(
       batch_builder,
       arrow::RecordBatchBuilder::Make(schema, arrow::default_memory_pool(), rows.size()));
 
-  // Parse each row into its own document, so that all DOM elements remain valid while
-  // the converter visits the rows once per column. The documents must not move
-  // after parsing, so the vector is sized once and never grown.
+  // The parser reuses its internal buffers for every row. Each row is appended to
+  // the builders before the next one is parsed, so its DOM elements only need to
+  // stay valid until then.
   simdjson::dom::parser parser;
-  std::vector<simdjson::dom::document> documents(rows.size());
-
-  std::vector<JsonValue> row_values;
-  row_values.reserve(rows.size());
-  for (size_t i = 0; i < rows.size(); ++i) {
-    ARROW_ASSIGN_OR_RAISE(auto row,
-                          Unwrap(parser.parse_into_document(documents[i], rows[i]),
-                                 "Failed to parse JSON row"));
-    row_values.emplace_back(row);
-  }
-
-  // Collect the values of all fields in one pass over the rows.
-  ARROW_ASSIGN_OR_RAISE(auto children, GetAllChildValues(row_values, schema->fields()));
-
-  // Inner converter will take the values of each field and be responsible for
-  // appending them to the provided array builder.
   JsonValueConverter converter;
-  for (int i = 0; i < batch_builder->num_fields(); ++i) {
-    std::shared_ptr<arrow::Field> field = schema->field(i);
-    ARROW_RETURN_NOT_OK(
-        converter.Convert(*field->type(), batch_builder->GetField(i), children[i]));
+  for (const std::string& row : rows) {
+    ARROW_ASSIGN_OR_RAISE(auto element,
+                          Unwrap(parser.parse(row), "Failed to parse JSON row"));
+    ARROW_ASSIGN_OR_RAISE(auto object,
+                          Unwrap(element.get_object(), "Failed to get JSON object"));
+
+    // Append each field of the row to its column builder.
+    for (int i = 0; i < batch_builder->num_fields(); ++i) {
+      std::shared_ptr<arrow::Field> field = schema->field(i);
+      ARROW_ASSIGN_OR_RAISE(auto value, GetField(object, field->name()));
+      ARROW_RETURN_NOT_OK(
+          converter.Convert(*field->type(), batch_builder->GetField(i), value));
+    }
   }
 
   std::shared_ptr<arrow::RecordBatch> batch;
