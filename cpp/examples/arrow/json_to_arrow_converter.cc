@@ -27,7 +27,6 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,26 +57,6 @@ arrow::Result<T> Unwrap(simdjson::simdjson_result<T> result, const char* what) {
   return value;
 }
 
-// Look up a field of a JSON object. Returns std::nullopt if the field is missing.
-arrow::Result<std::optional<simdjson::dom::element>> GetField(
-    simdjson::dom::object object, std::string_view name) {
-  simdjson::dom::element value;
-  simdjson::error_code error = object.at_key(name).get(value);
-  if (error == simdjson::NO_SUCH_FIELD) {
-    return std::nullopt;
-  }
-  if (error) {
-    return arrow::Status::Invalid("Failed to get JSON field '", name,
-                                  "': ", simdjson::error_message(error));
-  }
-  return value;
-}
-
-// A JSON value, or std::nullopt if it is missing.
-using JsonValue = std::optional<simdjson::dom::element>;
-
-bool IsNull(const JsonValue& value) { return !value.has_value() || value->is_null(); }
-
 /// \brief Visitor that appends a JSON value to an Arrow builder.
 ///
 /// Implements Visit() methods for each Arrow type; each one appends the current
@@ -87,13 +66,29 @@ class JsonValueConverter {
  public:
   /// \brief Append `value` to `builder`, according to `type`.
   arrow::Status Convert(const arrow::DataType& type, arrow::ArrayBuilder* builder,
-                        const JsonValue& value) {
-    if (IsNull(value)) {
+                        simdjson::dom::element value) {
+    if (value.is_null()) {
       return builder->AppendNull();
     }
     builder_ = builder;
-    value_ = *value;
+    value_ = value;
     return arrow::VisitTypeInline(type, this);
+  }
+
+  /// \brief Append the value of `field` in `object` to `builder`. A missing
+  /// field is appended as null.
+  arrow::Status ConvertField(const arrow::Field& field, arrow::ArrayBuilder* builder,
+                             simdjson::dom::object object) {
+    simdjson::dom::element value;
+    simdjson::error_code error = object.at_key(field.name()).get(value);
+    if (error == simdjson::NO_SUCH_FIELD) {
+      return builder->AppendNull();
+    }
+    if (error) {
+      return arrow::Status::Invalid("Failed to get JSON field '", field.name(),
+                                    "': ", simdjson::error_message(error));
+    }
+    return Convert(*field.type(), builder, value);
   }
 
   // Default implementation
@@ -146,10 +141,9 @@ class JsonValueConverter {
 
     // Append each field to its child builder. Missing fields become nulls.
     for (int i = 0; i < type.num_fields(); ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto child, GetField(object, type.field(i)->name()));
       JsonValueConverter child_converter;
-      ARROW_RETURN_NOT_OK(child_converter.Convert(
-          *type.field(i)->type(), builder->child_builder(i).get(), child));
+      ARROW_RETURN_NOT_OK(child_converter.ConvertField(
+          *type.field(i), builder->child_builder(i).get(), object));
     }
     return arrow::Status::OK();
   }
@@ -197,10 +191,8 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ConvertToRecordBatch(
 
     // Append each field of the row to its column builder.
     for (int i = 0; i < batch_builder->num_fields(); ++i) {
-      std::shared_ptr<arrow::Field> field = schema->field(i);
-      ARROW_ASSIGN_OR_RAISE(auto value, GetField(object, field->name()));
       ARROW_RETURN_NOT_OK(
-          converter.Convert(*field->type(), batch_builder->GetField(i), value));
+          converter.ConvertField(*schema->field(i), batch_builder->GetField(i), object));
     }
   }
 

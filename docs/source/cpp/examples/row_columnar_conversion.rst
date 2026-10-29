@@ -82,9 +82,9 @@ resulting record batch.
 
 The ``JsonValueConverter`` class is responsible for appending JSON values to Arrow array
 builders according to their Arrow data types. It supports integers, floating-point numbers,
-strings, booleans, structs, and lists. Null and missing values are appended as nulls. The
-``Unwrap`` helper converts simdjson results into ``arrow::Result`` values, while
-``GetField`` retrieves object fields and represents missing fields as ``std::nullopt``.
+strings, booleans, structs, and lists. ``ConvertField`` looks up a field of a JSON object
+and appends it, so null and missing values both become nulls. The ``Unwrap`` helper
+converts simdjson results into ``arrow::Result`` values.
 
 .. literalinclude:: ../../../../cpp/examples/arrow/json_to_arrow_converter.cc
    :language: cpp
